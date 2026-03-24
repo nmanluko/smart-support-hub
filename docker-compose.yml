@@ -1,0 +1,136 @@
+version: '3.9'
+
+# Smart Support Hub — Full microservices stack
+# Note: Azure Service Bus, Azure OpenAI, and Azure AI Search require real Azure credentials.
+# For local dev, see the .env.example for emulator/mock options.
+
+services:
+
+  # ── Shared infrastructure ──────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: hub-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: hub
+      POSTGRES_PASSWORD: hub_dev_pass
+      POSTGRES_DB: smarthub
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hub"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # Azure Service Bus emulator (local dev)
+  servicebus-emulator:
+    image: mcr.microsoft.com/azure-messaging/servicebus-emulator:latest
+    container_name: hub-servicebus
+    ports:
+      - "5672:5672"
+      - "9093:9093"
+    environment:
+      ACCEPT_EULA: "Y"
+
+  # ── Microservices ──────────────────────────────────────────────────────────
+  ticket-service:
+    build:
+      context: .
+      dockerfile: src/TicketService/Dockerfile
+    container_name: hub-ticket-service
+    ports:
+      - "5001:8080"
+    environment:
+      ConnectionStrings__DefaultConnection: "Host=postgres;Database=smarthub;Username=hub;Password=hub_dev_pass"
+      AzureServiceBus__ConnectionString: "${AZURE_SERVICEBUS_CONNECTION}"
+      Auth__Authority: "${AUTH_AUTHORITY}"
+      Auth__Audience: "${AUTH_AUDIENCE}"
+      ASPNETCORE_ENVIRONMENT: Development
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ai-triage-service:
+    build:
+      context: .
+      dockerfile: src/AITriageService/Dockerfile
+    container_name: hub-ai-triage
+    ports:
+      - "5002:8080"
+    environment:
+      AzureOpenAI__Endpoint: "${AZURE_OPENAI_ENDPOINT}"
+      AzureOpenAI__ApiKey: "${AZURE_OPENAI_KEY}"
+      AzureOpenAI__DeploymentName: "gpt-4o"
+      AzureAISearch__Endpoint: "${AZURE_SEARCH_ENDPOINT}"
+      AzureAISearch__Key: "${AZURE_SEARCH_KEY}"
+      AzureServiceBus__ConnectionString: "${AZURE_SERVICEBUS_CONNECTION}"
+      Services__TicketService: "http://ticket-service:8080"
+      ASPNETCORE_ENVIRONMENT: Development
+    depends_on:
+      - ticket-service
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: src/NotificationService/Dockerfile
+    container_name: hub-notifications
+    ports:
+      - "5003:8080"
+    environment:
+      AzureServiceBus__ConnectionString: "${AZURE_SERVICEBUS_CONNECTION}"
+      ASPNETCORE_ENVIRONMENT: Development
+    depends_on:
+      - ticket-service
+
+  knowledge-service:
+    build:
+      context: .
+      dockerfile: src/KnowledgeService/Dockerfile
+    container_name: hub-knowledge
+    ports:
+      - "5004:8080"
+    environment:
+      AzureAISearch__Endpoint: "${AZURE_SEARCH_ENDPOINT}"
+      AzureAISearch__Key: "${AZURE_SEARCH_KEY}"
+      AzureOpenAI__Endpoint: "${AZURE_OPENAI_ENDPOINT}"
+      AzureOpenAI__ApiKey: "${AZURE_OPENAI_KEY}"
+      ASPNETCORE_ENVIRONMENT: Development
+
+  analytics-service:
+    build:
+      context: .
+      dockerfile: src/AnalyticsService/Dockerfile
+    container_name: hub-analytics
+    ports:
+      - "5005:8080"
+    environment:
+      AzureServiceBus__ConnectionString: "${AZURE_SERVICEBUS_CONNECTION}"
+      ASPNETCORE_ENVIRONMENT: Development
+    depends_on:
+      - ticket-service
+
+  # ── API Gateway (YARP) ─────────────────────────────────────────────────────
+  api-gateway:
+    build:
+      context: .
+      dockerfile: src/ApiGateway/Dockerfile
+    container_name: hub-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+    depends_on:
+      - ticket-service
+      - ai-triage-service
+      - knowledge-service
+      - analytics-service
+
+volumes:
+  pg-data:
